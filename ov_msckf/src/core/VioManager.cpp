@@ -21,6 +21,8 @@
 
 #include "VioManager.h"
 
+#include <cstdlib>
+
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
 #include "feat/FeatureInitializer.h"
@@ -701,8 +703,23 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // Re-triangulate all current tracks in the current frame
   if (message.sensor_ids.at(0) == 0) {
 
-    // Re-triangulate features
-    retriangulate_active_tracks(message);
+    // Re-triangulate features: only for a reader (set_active_tracks_wanted). The linear systems it keeps from frame to
+    // frame go with the skipped frames: a reader that comes later starts them again.
+    static const int active_mode = [] {
+      const char *v = std::getenv("OV_ACTIVE_TRACKS");
+      return v && *v ? std::atoi(v) : -1;
+    }();
+    if (active_mode == 1 || (active_mode != 0 && active_tracks_wanted)) {
+      retriangulate_active_tracks(message);
+    } else if (active_tracks_time != -1) {
+      active_tracks_time = -1;
+      active_tracks_posinG.clear();
+      active_tracks_uvd.clear();
+      active_image = cv::Mat();
+      active_feat_linsys_A.clear();
+      active_feat_linsys_b.clear();
+      active_feat_linsys_count.clear();
+    }
 
     // Clear the MSCKF features only on the base camera
     // Thus we should be able to visualize the other unique camera stream

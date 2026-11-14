@@ -242,7 +242,11 @@ void ROS1Visualizer::visualize() {
   // Publish gt if we have it
   publish_groundtruth();
 
-  // Publish keyframe information
+  // Publish keyframe information. These topics are the only readers of the manager's active tracks: without a
+  // subscriber it skips re-triangulating them on the next frame.
+  _app->set_active_tracks_wanted(pub_loop_pose.getNumSubscribers() > 0 || pub_loop_point.getNumSubscribers() > 0 ||
+                                 pub_loop_extrinsic.getNumSubscribers() > 0 || pub_loop_intrinsics.getNumSubscribers() > 0 ||
+                                 it_pub_loop_img_depth.getNumSubscribers() > 0 || it_pub_loop_img_depth_color.getNumSubscribers() > 0);
   publish_loopclosure_information();
 
   // Save total state

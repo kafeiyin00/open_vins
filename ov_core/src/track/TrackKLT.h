@@ -236,6 +236,10 @@ protected:
   std::map<std::pair<size_t, size_t>, cv::Rect> ring_overlap_rois;
   std::mutex ring_overlap_mtx;
   const cv::Mat &get_ring_overlap(size_t cam_id_left, size_t cam_id_right, const cv::Mat &mask_right, cv::Rect &roi);
+  /// Ring stereo: the left image rendered in the right camera (get_ring_map), remapping only the box it reaches
+  std::map<std::pair<size_t, size_t>, cv::Rect> ring_warp_rois;
+  cv::Mat render_ring_view(const cv::Mat &left, const cv::Mat &mask_left, const cv::Mat &mask_right, size_t cam_id_left,
+                           size_t cam_id_right, int rows, int cols);
 
   // Parameters for our FAST grid detector
   int threshold;

@@ -153,6 +153,12 @@ public:
   static void fill_token_stats(FeatToken &tok, const std::shared_ptr<ov_core::Feature> &feat);
 
   /// Return the image used when projecting the active tracks
+  /// Whether anything reads get_active_tracks() / get_active_image(): the visualizer's loop-closure topics, set by it
+  /// on every frame from their subscribers. Without a reader the per-frame re-triangulation of every active track and
+  /// the track image are skipped (most of the 14 ms "re-tri & marg" a frame on the board, 2026-11-14).
+  /// OV_ACTIVE_TRACKS=1 computes them always, 0 never.
+  void set_active_tracks_wanted(bool wanted) { active_tracks_wanted = wanted; }
+
   void get_active_image(double &timestamp, cv::Mat &image) {
     timestamp = active_tracks_time;
     image = active_image;
@@ -290,6 +296,7 @@ protected:
 
   // Re-triangulated features 3d positions seen from the current frame (used in visualization)
   // For each feature we have a linear system A * p_FinG = b we create and increment their costs
+  std::atomic<bool> active_tracks_wanted{true};
   double active_tracks_time = -1;
   std::unordered_map<size_t, Eigen::Vector3d> active_tracks_posinG;
   std::unordered_map<size_t, Eigen::Vector3d> active_tracks_uvd;

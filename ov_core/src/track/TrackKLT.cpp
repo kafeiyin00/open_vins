@@ -1118,9 +1118,7 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
       if (have_rot && warped_pyr && !warped_pyr->empty()) {
         srcpyr = *warped_pyr;
       } else if (have_rot) {
-        const auto &maps = get_ring_map(cam_id_left, cam_id_right, img1pyr.at(0).rows, img1pyr.at(0).cols);
-        cv::Mat warped;
-        cv::remap(img0pyr.at(0), warped, maps.first, maps.second, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+        cv::Mat warped = render_ring_view(img0pyr.at(0), mask0, mask1, cam_id_left, cam_id_right, img1pyr.at(0).rows, img1pyr.at(0).cols);
         cv::buildOpticalFlowPyramid(warped, srcpyr, win_size, ring_pyr_levels >= 0 ? ring_pyr_levels : pyr_levels);
       } else {
         srcpyr = img0pyr;
@@ -1424,6 +1422,58 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
   ring_t_fast1 += secs(tr0, now());
 }
 
+cv::Mat TrackKLT::render_ring_view(const cv::Mat &left, const cv::Mat &mask_left, const cv::Mat &mask_right, size_t cam_id_left,
+                                   size_t cam_id_right, int rows, int cols) {
+  // Only the part of the rendered view that can matter is remapped: right pixels inside the right camera's mask whose
+  // source is inside the left camera's mask (every cross-camera candidate is a left feature, inside its mask, and
+  // a match must land inside the right mask), grown by what the cross-camera KLT reads around a point at its top
+  // pyramid level; the rest stays black. 2026-11-14: the full remap of four pairs was 23-26 ms of a 58 ms frame on
+  // the board, and the 220 deg fisheye's left image reaches nearly all of the right one, masks or not.
+  const auto &maps = get_ring_map(cam_id_left, cam_id_right, rows, cols);
+  cv::Rect roi;
+  static const bool full = [] {           // OV_RING_WARP_ROI=0: the whole image as before (for comparisons)
+    const char *v = std::getenv("OV_RING_WARP_ROI");
+    return v && *v && std::atoi(v) == 0;
+  }();
+  if (full) {
+    cv::Mat out;
+    cv::remap(left, out, maps.first, maps.second, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+    return out;
+  }
+  {
+    std::lock_guard<std::mutex> lck(ring_overlap_mtx);
+    auto it = ring_warp_rois.find({cam_id_left, cam_id_right});
+    if (it != ring_warp_rois.end())
+      roi = it->second;
+  }
+  if (roi.area() == 0) {
+    cv::Mat used = cv::Mat::zeros(rows, cols, CV_8UC1);
+    for (int v = 0; v < rows; v++) {
+      for (int u = 0; u < cols; u++) {
+        float x = maps.first.at<float>(v, u), y = maps.second.at<float>(v, u);
+        if (x < 0 || y < 0 || (!mask_right.empty() && mask_right.at<uint8_t>(v, u) > 127))
+          continue;
+        int xi = (int)x, yi = (int)y;
+        if (mask_left.empty() || (xi < mask_left.cols && yi < mask_left.rows && mask_left.at<uint8_t>(yi, xi) <= 127))
+          used.at<uint8_t>(v, u) = 255;
+      }
+    }
+    roi = cv::boundingRect(used);
+    int margin = 16 << std::max(0, ring_pyr_levels >= 0 ? ring_pyr_levels : pyr_levels);
+    roi = cv::Rect(roi.x - margin, roi.y - margin, roi.width + 2 * margin, roi.height + 2 * margin) & cv::Rect(0, 0, cols, rows);
+    if (roi.area() == 0)
+      roi = cv::Rect(0, 0, 1, 1);         // nothing shared: a black image, and no second look
+    std::lock_guard<std::mutex> lck(ring_overlap_mtx);
+    ring_warp_rois[{cam_id_left, cam_id_right}] = roi;
+    PRINT_INFO("[RING]: cam%zu rendered in cam%zu: box %dx%d at %d,%d (%.0f %% of the image)\n", cam_id_left, cam_id_right, roi.width,
+               roi.height, roi.x, roi.y, 100.0 * roi.area() / ((double)rows * cols));
+  }
+  cv::Mat out = cv::Mat::zeros(rows, cols, left.type());
+  cv::Mat dst = out(roi);
+  cv::remap(left, dst, maps.first(roi), maps.second(roi), cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+  return out;
+}
+
 const cv::Mat &TrackKLT::get_ring_overlap(size_t cam_id_left, size_t cam_id_right, const cv::Mat &mask_right, cv::Rect &roi) {
   auto key = std::make_pair(cam_id_left, cam_id_right);
   {
@@ -1631,10 +1681,8 @@ void TrackKLT::feed_ring(const CameraData &message) {
                       if (!pair_rotations.count({L, R}))
                         continue;
                       const cv::Mat &right = img_pyramid_last[R].at(0);
-                      const auto &maps = get_ring_map(L, R, right.rows, right.cols);
-                      cv::Mat w;
-                      cv::remap(img_pyramid_last[L].at(0), w, maps.first, maps.second, cv::INTER_LINEAR, cv::BORDER_CONSTANT,
-                                cv::Scalar(0));
+                      cv::Mat w = render_ring_view(img_pyramid_last[L].at(0), img_mask_last[L], img_mask_last[R], L, R, right.rows,
+                                                   right.cols);
                       cv::buildOpticalFlowPyramid(w, warped[k], win_size, ring_pyr_levels);
                     }
                   }));
