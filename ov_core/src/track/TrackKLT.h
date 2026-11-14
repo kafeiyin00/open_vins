@@ -192,7 +192,27 @@ protected:
   //                              gives (14 -> 25, 11 -> 21) at the same depth error (median 2-5 %), but the
   //                              trajectory error went from 7.8 to 10.8 cm and from 5.7 to 6.5 cm over 19 m,
   //                              and without them it stayed where it was (8.1 and 5.5 cm).
+  //   OV_RING_EXTRA (120)        overlap candidates: up to this many corners per pair and frame from the part of the
+  //   OV_RING_EXTRA_FAST (8)     left image the right camera also sees (get_ring_overlap), with this FAST threshold
+  //   OV_RING_EXTRA_TARGET (40)  instead of the camera's own (20), kept only if they match across, and checked against
+  //   OV_RING_EXTRA_PERIOD (2)   the epipolar plane. Only while the pair has fewer than TARGET tracks in both cameras,
+  //   OV_RING_EXTRA_STILL_ONLY   every PERIOD frames (15 standing still), and while the camera has fewer than
+  //            (1)               num_features + TARGET tracks. STILL_ONLY: only while the platform stands still
+  //                              (set_standstill()), for the landmarks a zero velocity update makes; 0 also in motion.
+  //                              The regular detection fills the whole image to num_features and leaves the overlap
+  //                              thin. 2026-11-14, simulation with truth: two-camera features at a standstill 10-14 ->
+  //                              57-65 a frame, standstill landmarks 14 / 11 -> 50 (max_slam), median depth error 3-5 %.
+  //                              In motion too: 100-140 two-camera features, 400-500 features a frame, the trajectory
+  //                              no better (two flights), so it is off there by default. 0 turns it all off.
+  //   OV_RING_EPI_GATE (0)       1: with the pair's translation known, every match must lie in the epipolar plane
+  //                              (ring_epi_deg) in front of the camera instead of within ring_max_angle_deg of the far
+  //                              bearing. Off by default in motion (on two simulated flights it changed the trajectory
+  //                              by up to 3.6 cm, not consistently better); always on standing still with overlap
+  //                              candidates and with depth seeds.
   int ring_parallel_warp = -1, ring_retry_frames = 0, ring_right_fast = 1, ring_pyr_levels = -1, ring_depth_seeds = 0;
+  int ring_extra = 120, ring_extra_fast = 8, ring_extra_target = 40, ring_extra_period = 2, ring_epi_gate = 0, ring_extra_still_only = 1;
+  long ring_extra_matched = 0;
+  std::map<std::pair<size_t, size_t>, long> ring_extra_last;
   double ring_epi_deg = 1.5;
   /// ids tracked in more than one camera this frame (feed_ring fills it, the pair detection adds its matches)
   std::unordered_set<size_t> ring_multi_ids;
@@ -203,12 +223,19 @@ protected:
   struct RingStats {
     int frames = 0;
     double features = 0, shared = 0, detected = 0, t_det = 0, t_fast0 = 0, t_warp = 0, t_klt = 0, t_fast1 = 0, t0 = -1;
+    long extra0 = 0; ///< ring_extra_matched at the start of the summary window
   } ring_stats;
 
   /// Ring stereo: per pair, remap tables that render the LEFT image in the RIGHT camera's projection (far-point assumption)
   std::map<std::pair<size_t, size_t>, std::pair<cv::Mat, cv::Mat>> ring_maps;
   std::mutex ring_maps_mtx;
   const std::pair<cv::Mat, cv::Mat> &get_ring_map(size_t cam_id_left, size_t cam_id_right, int rows, int cols);
+
+  /// Ring stereo: per pair, the left pixels whose far-away point the right camera sees inside its mask, and their box
+  std::map<std::pair<size_t, size_t>, cv::Mat> ring_overlaps;
+  std::map<std::pair<size_t, size_t>, cv::Rect> ring_overlap_rois;
+  std::mutex ring_overlap_mtx;
+  const cv::Mat &get_ring_overlap(size_t cam_id_left, size_t cam_id_right, const cv::Mat &mask_right, cv::Rect &roi);
 
   // Parameters for our FAST grid detector
   int threshold;

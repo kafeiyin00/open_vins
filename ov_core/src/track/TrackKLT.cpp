@@ -928,10 +928,34 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
   double min_feat_percent = 0.50;
   int num_featsneeded_0 = num_features - (int)pts0.size();
 
+  // Overlap candidates (ring_extra): corners in the part of the left image the right camera also sees, found with a
+  // low FAST threshold and kept only if they match across. Wanted while the pair has few tracks seen by both
+  // cameras, every ring_extra_period frames (15 while standing still: nothing changes from frame to frame then).
+  bool need_left = num_featsneeded_0 > std::min(20, (int)(min_feat_percent * num_features));
+  bool want_extra = false;
+  // room: the camera's own budget plus the target, so that matches that later lose the other camera (and stay as
+  // single-camera tracks) cannot make the feature count grow without end
+  int extra_room = std::min(ring_extra, num_features + ring_extra_target - (int)pts0.size());
+  if (ring_extra > 0 && extra_room > 0 && (!ring_extra_still_only || ring_standstill) && pair_rotations.count({cam_id_left, cam_id_right})) {
+    std::unordered_set<size_t> in_right(ids1.begin(), ids1.end());
+    int n_shared = 0;
+    for (size_t id : ids0)
+      n_shared += in_right.count(id) ? 1 : 0;
+    int period = ring_standstill ? 15 : std::max(1, ring_extra_period);
+    long &last = ring_extra_last[{cam_id_left, cam_id_right}];
+    if (n_shared < ring_extra_target && (last == 0 || ring_frame - last >= period || ring_frame < last)) {
+      want_extra = true;
+      last = ring_frame;
+    }
+  }
+
   // LEFT: if we need features we should extract them in the current frame
   // LEFT: we will also try to track them from this frame over to the right frame
   // LEFT: in the case that we have two features that are the same, then we should merge them
-  if (num_featsneeded_0 > std::min(20, (int)(min_feat_percent * num_features))) {
+  if (need_left || want_extra) {
+    std::vector<cv::KeyPoint> kpts0_new;
+    std::vector<cv::Point2f> pts0_new;
+    if (need_left) {
 
     // This is old extraction code that would extract from the whole image
     // This can be slow as this will recompute extractions for grid areas that we have max features already
@@ -956,8 +980,6 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
     Grider_GRID::perform_griding(img0pyr.at(0), mask0_updated, valid_locs, pts0_ext, num_features, grid_x, grid_y, threshold, true);
 
     // Now, reject features that are close a current feature
-    std::vector<cv::KeyPoint> kpts0_new;
-    std::vector<cv::Point2f> pts0_new;
     for (auto &kpt : pts0_ext) {
       // Check that it is in bounds
       int x_grid = (int)(kpt.pt.x / (float)min_px_dist);
@@ -971,6 +993,38 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
       grid_2d_close0.at<uint8_t>(y_grid, x_grid) = 255;
       kpts0_new.push_back(kpt);
       pts0_new.push_back(kpt.pt);
+    }
+    } // need_left
+
+    // the overlap candidates come after the regular ones: kpts0_new[n_regular..] are kept only if they match
+    size_t n_regular = kpts0_new.size();
+    if (want_extra) {
+      cv::Rect roi;
+      const cv::Mat &ov = get_ring_overlap(cam_id_left, cam_id_right, mask1, roi);
+      if (roi.area() > 0) {
+        cv::Mat allowed = ov(roi).clone();
+        allowed.setTo(0, mask0_updated(roi) > 127);
+        std::vector<cv::KeyPoint> ext;
+        cv::FastFeatureDetector::create(ring_extra_fast, true)->detect(img0pyr.at(0)(roi), ext, allowed);
+        std::sort(ext.begin(), ext.end(), [](const cv::KeyPoint &a, const cv::KeyPoint &b) { return a.response > b.response; });
+        int added = 0;
+        for (auto kpt : ext) {
+          kpt.pt.x += (float)roi.x;
+          kpt.pt.y += (float)roi.y;
+          int x = (int)kpt.pt.x, y = (int)kpt.pt.y, edge = 10;
+          if (x < edge || x >= img0pyr.at(0).cols - edge || y < edge || y >= img0pyr.at(0).rows - edge)
+            continue;
+          int x_grid = (int)(kpt.pt.x / (float)min_px_dist), y_grid = (int)(kpt.pt.y / (float)min_px_dist);
+          if (x_grid < 0 || x_grid >= size_close0.width || y_grid < 0 || y_grid >= size_close0.height ||
+              grid_2d_close0.at<uint8_t>(y_grid, x_grid) > 127)
+            continue;
+          grid_2d_close0.at<uint8_t>(y_grid, x_grid) = 255;
+          kpts0_new.push_back(kpt);
+          pts0_new.push_back(kpt.pt);
+          if (++added >= extra_room)
+            break;
+        }
+      }
     }
 
     ring_t_fast0 += secs(tp0, now());
@@ -987,8 +1041,11 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
     // Seeds along the epipolar curve for near objects: when the platform stands still (the frames are cheap then,
     // and nothing but the two cameras' baseline can give a depth), or always if asked for. See ring_depth_seeds.
     auto trans_it = pair_translations.find({cam_id_left, cam_id_right});
-    bool use_depths = have_rot && trans_it != pair_translations.end() && trans_it->second.norm() > 1e-4 &&
-                      (ring_depth_seeds >= 2 || (ring_depth_seeds == 1 && ring_standstill));
+    bool have_trans = have_rot && trans_it != pair_translations.end() && trans_it->second.norm() > 1e-4;
+    bool use_depths = have_trans && (ring_depth_seeds >= 2 || (ring_depth_seeds == 1 && ring_standstill));
+    // with the translation known a match is checked against the epipolar plane, not the 15 deg cone: always with
+    // ring_epi_gate, else while standing still with overlap candidates (their low-threshold corners need it)
+    bool epi_gate = have_trans && (use_depths || ring_epi_gate || (ring_extra > 0 && ring_standstill));
     // nothing changes between two frames of a standstill: a track that did not match waits before the next try
     int retry_frames = (use_depths && ring_standstill) ? std::max(ring_retry_frames, 15) : ring_retry_frames;
     std::vector<cv::Point2f> cand_pts0;   // location in the left image
@@ -1080,9 +1137,11 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
       // 1 m, 0.6 m, 0.4 m, 0.3 m and 0.22 m, each about one KLT reach from the next in the image.
       std::vector<double> seed_depths = {0.0};
       Eigen::Vector3d t_LinR = Eigen::Vector3d::Zero(), epi = Eigen::Vector3d::Zero();
-      if (use_depths) {
+      if (epi_gate) {
         t_LinR = trans_it->second;
         epi = t_LinR.normalized();
+      }
+      if (use_depths) {
         for (double baselines : {25.0, 12.5, 7.5, 5.0, 3.75, 2.75})
           seed_depths.push_back(baselines * t_LinR.norm());
       }
@@ -1138,11 +1197,11 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
             Eigen::Vector2f n1 = camera_calib.at(cam_id_right)->undistort_f(Eigen::Vector2f(p1.x, p1.y));
             Eigen::Vector3d bm(n1(0), n1(1), 1.0);
             bm.normalize();
-            if (use_depths) {
+            if ((int)mask1.at<uint8_t>((int)p1.y, (int)p1.x) > 127)
+              continue;
+            if (epi_gate) {
               // the calibration says where it may be: in the plane of the far bearing and the left camera's
               // centre, between that bearing and the centre (a positive depth)
-              if ((int)mask1.at<uint8_t>((int)p1.y, (int)p1.x) > 127)
-                continue;
               Eigen::Vector3d n = bearing_pred.at(i).cross(epi);
               if (n.norm() < 1e-6 || std::abs(n.normalized().dot(bm)) > sin_epi)
                 continue;
@@ -1195,7 +1254,21 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
 
       // Record: new features go to the left (and to the right if matched), existing tracks gain a right observation
       for (size_t i = 0; i < cand_pts0.size(); i++) {
-        if (cand_new[i] >= 0) {
+        if (cand_new[i] >= (int)n_regular) {
+          // an overlap candidate: both cameras or nothing
+          if (!match_ok[i] || !make_room(cand_pts1.at(i)))
+            continue;
+          cv::KeyPoint kp0 = kpts0_new.at(cand_new[i]);
+          size_t temp = ++currid;
+          pts0.push_back(kp0);
+          ids0.push_back(temp);
+          cv::KeyPoint kp1 = kp0;
+          kp1.pt = cand_pts1.at(i);
+          pts1.push_back(kp1);
+          ids1.push_back(temp);
+          ring_multi_ids.insert(temp);
+          ring_extra_matched++;
+        } else if (cand_new[i] >= 0) {
           cv::KeyPoint kp0 = kpts0_new.at(cand_new[i]);
           bool oob_left = ((int)kp0.pt.x < 0 || (int)kp0.pt.x >= img0pyr.at(0).cols || (int)kp0.pt.y < 0 || (int)kp0.pt.y >= img0pyr.at(0).rows);
           if (oob_left)
@@ -1351,6 +1424,42 @@ void TrackKLT::perform_detection_pair(const std::vector<cv::Mat> &img0pyr, const
   ring_t_fast1 += secs(tr0, now());
 }
 
+const cv::Mat &TrackKLT::get_ring_overlap(size_t cam_id_left, size_t cam_id_right, const cv::Mat &mask_right, cv::Rect &roi) {
+  auto key = std::make_pair(cam_id_left, cam_id_right);
+  {
+    std::lock_guard<std::mutex> lck(ring_overlap_mtx);
+    auto it = ring_overlaps.find(key);
+    if (it != ring_overlaps.end()) {
+      roi = ring_overlap_rois.at(key);
+      return it->second;
+    }
+  }
+  // every right pixel inside the right camera's mask, back to where the far-away point is in the left image
+  const auto &maps = get_ring_map(cam_id_left, cam_id_right, mask_right.rows, mask_right.cols);
+  cv::Mat ov = cv::Mat::zeros(mask_right.rows, mask_right.cols, CV_8UC1);
+  int edge = 12;
+  for (int v = edge; v < mask_right.rows - edge; v++) {
+    for (int u = edge; u < mask_right.cols - edge; u++) {
+      if (mask_right.at<uint8_t>(v, u) > 127)
+        continue;
+      float x = maps.first.at<float>(v, u), y = maps.second.at<float>(v, u);
+      if (x < 0 || y < 0)
+        continue;
+      int xi = (int)std::lround(x), yi = (int)std::lround(y);
+      if (xi >= 0 && yi >= 0 && xi < ov.cols && yi < ov.rows)
+        ov.at<uint8_t>(yi, xi) = 255;
+    }
+  }
+  cv::dilate(ov, ov, cv::Mat(), cv::Point(-1, -1), 1);
+  cv::Rect r = cv::boundingRect(ov);
+  PRINT_INFO("[RING]: overlap of cam%zu seen by cam%zu: %.0f %% of the image, box %dx%d at %d,%d\n", cam_id_left, cam_id_right,
+             100.0 * cv::countNonZero(ov) / (double)ov.total(), r.width, r.height, r.x, r.y);
+  std::lock_guard<std::mutex> lck(ring_overlap_mtx);
+  ring_overlap_rois[key] = r;
+  roi = r;
+  return ring_overlaps.emplace(key, ov).first->second;
+}
+
 const std::pair<cv::Mat, cv::Mat> &TrackKLT::get_ring_map(size_t cam_id_left, size_t cam_id_right, int rows, int cols) {
   std::lock_guard<std::mutex> lck(ring_maps_mtx);
   auto key = std::make_pair(cam_id_left, cam_id_right);
@@ -1450,9 +1559,17 @@ void TrackKLT::feed_ring(const CameraData &message) {
     ring_right_fast = env("OV_RING_RIGHT_FAST", 1);
     ring_pyr_levels = std::min(pyr_levels, std::max(0, env("OV_RING_PYR_LEVELS", 3)));
     ring_depth_seeds = env("OV_RING_DEPTH_SEEDS", 0);
+    ring_extra = std::max(0, env("OV_RING_EXTRA", 120));
+    ring_extra_fast = std::max(1, env("OV_RING_EXTRA_FAST", 8));
+    ring_extra_target = std::max(0, env("OV_RING_EXTRA_TARGET", 40));
+    ring_extra_period = std::max(1, env("OV_RING_EXTRA_PERIOD", 2));
+    ring_epi_gate = env("OV_RING_EPI_GATE", 0);
+    ring_extra_still_only = env("OV_RING_EXTRA_STILL_ONLY", 1);
     PRINT_INFO("[RING]: parallel warp %d, retry a failed cross-camera match after %d frames, right-image top-up %d, "
-               "cross-camera KLT up to pyramid level %d (temporal %d), depth seeds %d (0 never, 1 standing still, 2 always)\n",
-               ring_parallel_warp, ring_retry_frames, ring_right_fast, ring_pyr_levels, pyr_levels, ring_depth_seeds);
+               "cross-camera KLT up to pyramid level %d (temporal %d), depth seeds %d (0 never, 1 standing still, 2 always), "
+               "overlap candidates %d (FAST %d, while a pair has < %d shared tracks, every %d frames%s), epipolar gate %d\n",
+               ring_parallel_warp, ring_retry_frames, ring_right_fast, ring_pyr_levels, pyr_levels, ring_depth_seeds, ring_extra,
+               ring_extra_fast, ring_extra_target, ring_extra_period, ring_extra_still_only ? ", only standing still" : "", ring_epi_gate);
   }
   ring_frame++;
   ring_t_fast0 = ring_t_warp = ring_t_klt = ring_t_fast1 = 0;
@@ -1625,12 +1742,14 @@ void TrackKLT::feed_ring(const CameraData &message) {
   rs.t_fast1 += ring_t_fast1;
   if (message.timestamp - rs.t0 >= 5.0) {
     double n = rs.frames;
-    PRINT_INFO("[RING]: %d frames in %.1f s, per frame %.0f features (%.1f seen by 2+ cameras, %.1f new), ring detection %.1f ms "
-               "(left FAST %.1f, warp %.1f, cross KLT %.1f, right FAST %.1f)\n",
-               rs.frames, message.timestamp - rs.t0, rs.features / n, rs.shared / n, rs.detected / n, 1000 * rs.t_det / n,
-               1000 * rs.t_fast0 / n, 1000 * rs.t_warp / n, 1000 * rs.t_klt / n, 1000 * rs.t_fast1 / n);
+    PRINT_INFO("[RING]: %d frames in %.1f s, per frame %.0f features (%.1f seen by 2+ cameras, %.1f new, %.1f overlap matches), ring "
+               "detection %.1f ms (left FAST %.1f, warp %.1f, cross KLT %.1f, right FAST %.1f)\n",
+               rs.frames, message.timestamp - rs.t0, rs.features / n, rs.shared / n, rs.detected / n,
+               (ring_extra_matched - rs.extra0) / n, 1000 * rs.t_det / n, 1000 * rs.t_fast0 / n, 1000 * rs.t_warp / n,
+               1000 * rs.t_klt / n, 1000 * rs.t_fast1 / n);
     rs = RingStats();
     rs.t0 = message.timestamp;
+    rs.extra0 = ring_extra_matched;
   }
 }
 
