@@ -31,6 +31,7 @@
 #include "utils/print.h"
 #include "utils/sensor_data.h"
 
+#include <csignal>
 #include <execinfo.h>
 #include <opencv2/core/utility.hpp>
 
@@ -49,11 +50,33 @@ static int nv_cv_error_hook(int status, const char *func, const char *msg, const
   return 0;
 }
 static int nv_cv_frames_skipped = 0;
+// NV_SIM 2026-11-27: a segfault of the goal-directed tracker in closed loop left no stack (no core dumps): print it, then die as before
+// NV_SIM 2026-11-27: OpenVINS calls std::exit after PRINT_ERROR in several checks; print who called exit (the message itself is lost
+// when stdout is a pipe and the exit crashes, hence also line-buffered stdout below)
+static void nv_atexit() {
+  fprintf(stderr, "[OV-EXIT] exit() called; call stack:\n");
+  void *bt[64];
+  int n = backtrace(bt, 64);
+  backtrace_symbols_fd(bt, n, 2);
+}
+static void nv_fatal_signal(int sig) {
+  fprintf(stderr, "[OV-FATAL] signal %d; call stack:\n", sig);
+  void *bt[64];
+  int n = backtrace(bt, 64);
+  backtrace_symbols_fd(bt, n, 2);
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
 
 ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<VioManager> app, std::shared_ptr<Simulator> sim)
     : _node(node), _app(app), _sim(sim), thread_update_running(false) {
 
   cv::redirectError(nv_cv_error_hook);
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::atexit(nv_atexit);
+  signal(SIGSEGV, nv_fatal_signal);
+  signal(SIGBUS, nv_fatal_signal);
+  signal(SIGFPE, nv_fatal_signal);
 
   // Setup our transform broadcaster
   mTfBr = std::make_shared<tf2_ros::TransformBroadcaster>(node);
