@@ -31,12 +31,29 @@
 #include "utils/print.h"
 #include "utils/sensor_data.h"
 
+#include <execinfo.h>
+#include <opencv2/core/utility.hpp>
+
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
 
+// NV_SIM 2026-11-27: OpenVINS died in flight on an OpenCV assertion (matrix.cpp:768, row range out of the matrix) in 2 of ~75 GS tours,
+// without a stack (no core dumps). OpenCV calls this hook before it throws: print where the error came from, then let it throw.
+static int nv_cv_error_hook(int status, const char *func, const char *msg, const char *file, int line, void *) {
+  fprintf(stderr, "[OV-CV-ERROR] %s (status %d) in %s at %s:%d; call stack:\n", msg, status, func, file, line);
+  void *bt[64];
+  int n = backtrace(bt, 64);
+  backtrace_symbols_fd(bt, n, 2);
+  fflush(stderr);
+  return 0;
+}
+static int nv_cv_frames_skipped = 0;
+
 ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<VioManager> app, std::shared_ptr<Simulator> sim)
     : _node(node), _app(app), _sim(sim), thread_update_running(false) {
+
+  cv::redirectError(nv_cv_error_hook);
 
   // Setup our transform broadcaster
   mTfBr = std::make_shared<tf2_ros::TransformBroadcaster>(node);
@@ -171,7 +188,10 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   _node->declare_parameter<std::string>("topic_imu", "/imu0");
   _node->get_parameter("topic_imu", topic_imu);
   parser->parse_external("relative_config_imu", "imu0", "rostopic", topic_imu);
-  sub_imu = _node->create_subscription<sensor_msgs::msg::Imu>(topic_imu, rclcpp::SensorDataQoS(),
+  // NV_SIM 2026-11-27: SensorDataQoS keeps only 5 messages. With use_multi_threading_subs off, callback_inertial blocks until the camera
+  // update is done (4-camera ring, 50-200 ms under load), so a 200 Hz IMU lost most of its messages during every update ("No IMU
+  // measurements to propagate", divergence in the loaded simulator). Keep 2000 (10 s): messages wait instead of being dropped.
+  sub_imu = _node->create_subscription<sensor_msgs::msg::Imu>(topic_imu, rclcpp::SensorDataQoS().keep_last(2000),
                                                               std::bind(&ROS2Visualizer::callback_inertial, this, std::placeholders::_1));
   PRINT_INFO("subscribing to IMU: %s\n", topic_imu.c_str());
 
@@ -489,8 +509,15 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
       while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
-        _app->feed_measurement_camera(camera_queue.at(0));
-        visualize();
+        try {
+          _app->feed_measurement_camera(camera_queue.at(0));
+          visualize();
+        } catch (const cv::Exception &e) {
+          // NV_SIM 2026-11-27: skip the frame instead of dying (the hook above has printed the stack)
+          nv_cv_frames_skipped++;
+          PRINT_ERROR(RED "[OV-CV-ERROR] frame %.3f skipped after an OpenCV error (%d so far): %s\n" RESET, camera_queue.at(0).timestamp,
+                      nv_cv_frames_skipped, e.what());
+        }
         camera_queue.pop_front();
         auto rT0_2 = boost::posix_time::microsec_clock::local_time();
         double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
