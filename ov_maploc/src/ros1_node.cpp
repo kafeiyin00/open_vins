@@ -111,6 +111,9 @@ public:
     pnh.param<std::string>("transport", transport, "raw"); // raw | compressed
     pnh.param<std::string>("pose_topic", pose_topic_, "/ov_msckf/poseimu");
     pnh.param("reloc_hz", reloc_hz, 1.0);
+    // after a failed attempt, wait this long before the next one (0: every reloc_hz tick). On the board the attempts
+    // share the CPU with OpenVINS, and before a fix every one is a full map search (0.4-0.7 s on an A76).
+    pnh.param("retry_s", retry_s_, 0.0);
     pnh.param<std::string>("start", start_, ""); // "x,y,yaw_deg" or "x,y,z,yaw_deg" of the first VIO pose in the map
     pnh.param<std::string>("map_frame", map_frame_, "map");
     pnh.param<std::string>("odom_frame", odom_frame_, "global");
@@ -145,6 +148,8 @@ public:
       throw std::runtime_error("maploc: ~transport must be 'raw' or 'compressed', not '" + transport + "'");
     if (reloc_hz <= 0)
       throw std::runtime_error("maploc: ~reloc_hz must be > 0");
+    if (retry_s_ < 0)
+      throw std::runtime_error("maploc: ~retry_s must be >= 0");
 
     auto map = std::make_shared<RuntimeMap>(RuntimeMap::load(map_path));
     const auto cams = load_ring(calib, masks);
@@ -170,8 +175,9 @@ public:
     publish_map_points(*map);
     timer_reloc_ = nh.createWallTimer(ros::WallDuration(1.0 / reloc_hz), &MaplocNode::tick_reloc, this);
     worker_ = std::thread([this] { worker_loop(); });
-    ROS_INFO("map %s: %zu landmarks, %zu keyframes, %d cameras (%s); relocalizing at %.1f Hz", map_path.c_str(), map->num_points(),
-             map->num_keyframes(), n_cams_, transport.c_str(), reloc_hz);
+    ROS_INFO("map %s: %zu landmarks, %zu keyframes, %d cameras (%s); relocalizing at %.1f Hz, after a failure every %.1f s",
+             map_path.c_str(), map->num_points(), map->num_keyframes(), n_cams_, transport.c_str(), reloc_hz,
+             std::max(retry_s_, 1.0 / reloc_hz));
   }
 
   ~MaplocNode() {
@@ -283,6 +289,8 @@ private:
   void tick_reloc(const ros::WallTimerEvent &) {
     if (busy_ || frames_.empty() || !loc_->started())
       return;
+    if (ros::WallTime::now().toSec() < next_try_.load()) // the last attempt failed: ~retry_s
+      return;
     // newest frame OpenVINS already produced a pose for (it runs behind the images)
     for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
       Eigen::Matrix4d T;
@@ -311,11 +319,14 @@ private:
         job = std::move(job_);
         has_job_ = false;
       }
+      const double t_start = ros::WallTime::now().toSec();
+      bool ok = false;
       try {
         std::vector<cv::Mat> grays;
         for (const auto &m : job.imgs)
           grays.push_back(to_gray(m));
         const LocResult r = loc_->localize(grays, job.T_odom_imu, job.stamp);
+        ok = r.ok;
         n_try_++;
         if (r.ok) {
           n_ok_++;
@@ -343,6 +354,7 @@ private:
       } catch (const std::exception &e) {
         ROS_ERROR("relocalization failed: %s", e.what());
       }
+      next_try_ = ok ? 0.0 : t_start + retry_s_;
       busy_ = false;
     }
   }
@@ -451,6 +463,8 @@ private:
   Job job_;
   bool has_job_ = false, stop_ = false;
   std::atomic<bool> busy_{false};
+  std::atomic<double> next_try_{0.0}; // wall time before which no attempt starts (set after a failure)
+  double retry_s_ = 0;
   int n_try_ = 0, n_ok_ = 0;
   double last_fix_ = -1;
 };

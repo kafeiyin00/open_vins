@@ -15,13 +15,17 @@
   <arg name="transport" default="raw"/>
   <arg name="pose_topic" default="/ov_msckf/poseimu"/>
   <arg name="reloc_hz" default="1.0"/>
+  <!-- after a failed attempt the next one waits this long (s; 0: every reloc_hz tick) -->
+  <arg name="retry_s" default="0.0"/>
+  <!-- e.g. "taskset -c 0-3 nice -n 10": keep the attempts off OpenVINS's cores -->
+  <arg name="launch_prefix" default=""/>
   <arg name="threads" default="1"/>
   <!-- false next to a running SLAM: relocalization failing must not take open_vins down -->
   <arg name="required" default="true"/>
   <!-- true: /maploc/debug + /maploc/debug_image every attempt (slam-web's match display) -->
   <arg name="debug" default="false"/>
 
-  <node name="maploc" pkg="ov_maploc" type="maploc_node" output="screen" required="$(arg required)">
+  <node name="maploc" pkg="ov_maploc" type="maploc_node" output="screen" required="$(arg required)" launch-prefix="$(arg launch_prefix)">
     <param name="map" type="str" value="$(arg map)"/>
     <param name="calib" type="str" value="$(arg calib)"/>
     <param name="masks" type="str" value="$(arg masks)"/>
@@ -29,6 +33,7 @@
     <param name="transport" type="str" value="$(arg transport)"/>
     <param name="pose_topic" type="str" value="$(arg pose_topic)"/>
     <param name="reloc_hz" type="double" value="$(arg reloc_hz)"/>
+    <param name="retry_s" type="double" value="$(arg retry_s)"/>
     <param name="threads" type="int" value="$(arg threads)"/>
     <param name="debug" type="bool" value="$(arg debug)"/>
   </node>
