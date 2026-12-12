@@ -193,8 +193,10 @@ void ROS1Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     sync_subs_cam.push_back(image_sub1);
     PRINT_INFO("subscribing to cam (stereo): %s\n", cam_topic0.c_str());
     PRINT_INFO("subscribing to cam (stereo): %s\n", cam_topic1.c_str());
-  } else if (_app->get_params().use_stereo && _app->get_params().state_options.num_cameras > 2) {
-    // Ring stereo: every camera feeds callback_ring, which assembles one N-image measurement per stamp
+  } else if (_app->get_params().state_options.num_cameras > 2) {
+    // A ring (more than two cameras, stereo or not): every camera feeds callback_ring, which assembles one N-image
+    // measurement per stamp; without use_stereo TrackKLT then tracks each camera on its own. (Before 2026-12-12 only
+    // with use_stereo: without it every camera went through callback_monocular, one filter update per image.)
     for (int i = 0; i < _app->get_params().state_options.num_cameras; i++) {
       std::string cam_topic;
       _nh->param<std::string>("topic_camera" + std::to_string(i), cam_topic, "/cam" + std::to_string(i) + "/image_raw");
@@ -492,7 +494,7 @@ void ROS1Visualizer::callback_inertial(const sensor_msgs::Imu::ConstPtr &msg) {
   auto process = [this, timestamp_imu] {
     // Count how many unique image streams
     auto params = _app->get_params();
-    bool ring = (params.use_stereo && params.state_options.num_cameras > 2);
+    bool ring = params.state_options.num_cameras > 2;   // frames assembled by callback_ring, stereo or not
     size_t num_unique_cameras = (params.state_options.num_cameras == 2 || ring) ? 1 : params.state_options.num_cameras;
     {
       std::lock_guard<std::mutex> lck(camera_queue_mtx);

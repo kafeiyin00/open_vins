@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
 
   // Ring stereo (use_stereo with > 2 cameras, the RK3588_SLAM fisheye ring): every camera message goes to
   // callback_ring, which assembles the frames; none is dropped for falling behind, so a run repeats.
-  const bool ring = params.use_stereo && params.state_options.num_cameras > 2;
+  const bool ring = params.state_options.num_cameras > 2;   // stereo or not (TrackKLT: mono per camera without use_stereo)
   if (ring)
     viz->set_drop_stale(false);
   bool odometry;
