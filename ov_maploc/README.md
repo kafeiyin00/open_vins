@@ -100,7 +100,7 @@ board one trigger's stamps differ by up to ~1 us between cameras).
 | out: `/maploc/map_points` | landmarks (transient local) |
 
 Parameters: `reloc_hz` (1.0), `retry_s` (0; ROS 1 node: after a failed attempt
-the next one waits this long), `orb_n` (1000), `threads` (1; >1 processes the
+the next one starts this long after its end), `orb_n` (1000), `threads` (1; >1 processes the
 cameras in parallel), `kf_radius`, `kf_radius_max`, `kf_max`, `ratio`,
 `ransac_px`, `min_inliers`, `max_tilt_deg`, `max_jump_m`, `max_jump_deg`,
 `alpha`, `start`, `map_frame` (`map`), `odom_frame` (`global`).

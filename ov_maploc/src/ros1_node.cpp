@@ -175,7 +175,7 @@ public:
     publish_map_points(*map);
     timer_reloc_ = nh.createWallTimer(ros::WallDuration(1.0 / reloc_hz), &MaplocNode::tick_reloc, this);
     worker_ = std::thread([this] { worker_loop(); });
-    ROS_INFO("map %s: %zu landmarks, %zu keyframes, %d cameras (%s); relocalizing at %.1f Hz, after a failure every %.1f s",
+    ROS_INFO("map %s: %zu landmarks, %zu keyframes, %d cameras (%s); relocalizing at %.1f Hz, after a failure %.1f s after its end",
              map_path.c_str(), map->num_points(), map->num_keyframes(), n_cams_, transport.c_str(), reloc_hz,
              std::max(retry_s_, 1.0 / reloc_hz));
   }
@@ -319,7 +319,6 @@ private:
         job = std::move(job_);
         has_job_ = false;
       }
-      const double t_start = ros::WallTime::now().toSec();
       bool ok = false;
       try {
         std::vector<cv::Mat> grays;
@@ -354,7 +353,9 @@ private:
       } catch (const std::exception &e) {
         ROS_ERROR("relocalization failed: %s", e.what());
       }
-      next_try_ = ok ? 0.0 : t_start + retry_s_;
+      // From the end of the attempt: an attempt longer than retry_s (8.8 s on the little cores under a flight load,
+      // 2026-12-13) would otherwise start the next one at once, and the search would never pause.
+      next_try_ = ok ? 0.0 : ros::WallTime::now().toSec() + retry_s_;
       busy_ = false;
     }
   }
