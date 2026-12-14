@@ -68,10 +68,63 @@ public:
     std::lock_guard<std::mutex> lck(imu_data_mtx);
     imu_data.emplace_back(message);
 
+    // Shock samples: group them into events (samples closer than shock_gap)
+    if (shock_acc > 0 || shock_gyro > 0) {
+      const bool s = (shock_acc > 0 && std::abs(message.am.norm() - _gravity(2)) > shock_acc) ||
+                     (shock_gyro > 0 && message.wm.norm() > shock_gyro);
+      if (s) {
+        if (shock_events.empty() || message.timestamp - shock_events.back().second > shock_gap) {
+          shock_events.emplace_back(message.timestamp, message.timestamp);
+          if (shock_events.size() > 32) {
+            shock_events.erase(shock_events.begin());
+            shock_event_total++;
+          }
+        } else {
+          shock_events.back().second = message.timestamp;
+        }
+      }
+    }
+
     // Clean old measurements
     // std::cout << "PROP: imu_data.size() " << imu_data.size() << std::endl;
     clean_old_imu_measurements(oldest_time - 0.10);
   }
+
+  /**
+   * @brief Shock handling (see VioManagerOptions::shock_*): thresholds and the uncertainty added to every propagation
+   * interval that holds shock samples (sigma_ori in rad).
+   */
+  void set_shock(double acc, double gyro, double gap, double sigma_ori, double sigma_vel, double sigma_pos) {
+    std::lock_guard<std::mutex> lck(imu_data_mtx);
+    shock_acc = acc;
+    shock_gyro = gyro;
+    shock_gap = gap;
+    shock_sigma_ori = sigma_ori;
+    shock_sigma_vel = sigma_vel;
+    shock_sigma_pos = sigma_pos;
+  }
+
+  /// Time (IMU clock) of the last shock sample seen so far, -1 if none
+  double last_shock_time() {
+    std::lock_guard<std::mutex> lck(imu_data_mtx);
+    return shock_events.empty() ? -1.0 : shock_events.back().second;
+  }
+
+  /// If a shock sample lies in (t0, t1] (IMU clock)
+  bool shock_between(double t0, double t1) {
+    std::lock_guard<std::mutex> lck(imu_data_mtx);
+    for (const auto &e : shock_events)
+      if (e.first <= t1 && e.second > t0)
+        return true;
+    return false;
+  }
+
+  /// Number of shock events and of propagation intervals inflated so far (for logs)
+  int shock_event_count() {
+    std::lock_guard<std::mutex> lck(imu_data_mtx);
+    return shock_event_total + (int)shock_events.size();
+  }
+  int shock_inflation_count() const { return shock_inflations; }
 
   /**
    * @brief This will remove any IMU measurements that are older then the given measurement time
@@ -437,6 +490,13 @@ protected:
   /// Our history of IMU messages (time, angular, linear)
   std::vector<ov_core::ImuData> imu_data;
   std::mutex imu_data_mtx;
+
+  /// Shock handling: thresholds (0 = off), uncertainty per inflated interval, events (first, last shock sample)
+  double shock_acc = 0.0, shock_gyro = 0.0, shock_gap = 0.5;
+  double shock_sigma_ori = 0.0, shock_sigma_vel = 0.0, shock_sigma_pos = 0.0;
+  std::vector<std::pair<double, double>> shock_events;
+  int shock_event_total = 0;
+  std::atomic<int> shock_inflations{0};
 
   /// Gravity vector
   Eigen::Vector3d _gravity;

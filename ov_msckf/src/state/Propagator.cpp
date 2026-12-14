@@ -127,6 +127,19 @@ void Propagator::propagate_and_clone(std::shared_ptr<State> state, double timest
       Phi_order.push_back(state->_calib_imu_ACCtoIMU);
     }
   }
+  // Shock: the samples of an impact are snapshots too sparse to integrate, so the propagated orientation / velocity /
+  // position carry an error the IMU noise model does not cover. Add it here (IMU error state: theta 0-2, p 3-5, v 6-8),
+  // so the following camera updates are trusted to pull the state back.
+  if ((shock_acc > 0 || shock_gyro > 0) && shock_between(time0, time1)) {
+    Qd_summed.block(0, 0, 3, 3) += std::pow(shock_sigma_ori, 2) * Eigen::Matrix3d::Identity();
+    Qd_summed.block(3, 3, 3, 3) += std::pow(shock_sigma_pos, 2) * Eigen::Matrix3d::Identity();
+    Qd_summed.block(6, 6, 3, 3) += std::pow(shock_sigma_vel, 2) * Eigen::Matrix3d::Identity();
+    shock_inflations++;
+    PRINT_WARNING(YELLOW "[SHOCK]: shock samples in %.3f..%.3f: orientation / velocity / position uncertainty +%.1f deg / +%.2f m/s / "
+                         "+%.2f m (inflation %d)\n" RESET,
+                  time0, time1, shock_sigma_ori * 180.0 / M_PI, shock_sigma_vel, shock_sigma_pos, (int)shock_inflations);
+  }
+
   StateHelper::EKFPropagation(state, Phi_order, Phi_order, Phi_summed, Qd_summed);
 
   // Set timestamp data

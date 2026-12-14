@@ -171,6 +171,10 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
 
   // Initialize our state propagator
   propagator = std::make_shared<Propagator>(params.imu_noises, params.gravity_mag);
+  if (params.shock_acc > 0 || params.shock_gyro > 0) {
+    propagator->set_shock(params.shock_acc, params.shock_gyro, params.shock_gap, params.shock_sigma_ori_deg * M_PI / 180.0,
+                          params.shock_sigma_vel, params.shock_sigma_pos);
+  }
 
   // Our state initialize
   initializer = std::make_shared<ov_init::InertialInitializer>(params.init_options, trackFEATS->get_feature_database());
@@ -207,9 +211,28 @@ void VioManager::feed_measurement_imu(const ov_core::ImuData &message) {
 
   // Push back to the zero velocity updater if it is enabled
   // No need to push back if we are just doing the zv-update at the begining and we have moved
-  if (is_initialized_vio && updaterZUPT != nullptr && (!params.zupt_only_at_beginning || !has_moved_since_zupt)) {
+  // (unless a shock can re-arm it: then it needs the IMU at any time)
+  if (is_initialized_vio && updaterZUPT != nullptr &&
+      (!params.zupt_only_at_beginning || !has_moved_since_zupt || params.shock_rearm_zupt)) {
     updaterZUPT->feed_imu(message, oldest_time);
   }
+}
+
+bool VioManager::zupt_allowed(double cam_time) {
+  const double t_off = state->_calib_dt_CAMtoIMU->value()(0);
+  const bool shock_on = params.shock_acc > 0 || params.shock_gyro > 0;
+  // Never over an interval with shock samples: they would enter the update as "zero motion"
+  if (shock_on && propagator->shock_between(state->_timestamp + t_off, cam_time + t_off))
+    return false;
+  if (!params.zupt_only_at_beginning || !has_moved_since_zupt)
+    return true;
+  // Re-armed after a shock: the interval starts after the shock settled, within the window
+  if (shock_on && params.shock_rearm_zupt) {
+    const double ts = propagator->last_shock_time();
+    if (ts > 0 && state->_timestamp + t_off >= ts + params.shock_zupt_settle && cam_time + t_off <= ts + params.shock_zupt_window)
+      return true;
+  }
+  return false;
 }
 
 void VioManager::feed_measurement_simulation(double timestamp, const std::vector<int> &camids,
@@ -316,14 +339,22 @@ void VioManager::track_image_and_update(const ov_core::CameraData &message_const
   // Check if we should do zero-velocity, if so update the state with it
   // Note that in the case that we only use in the beginning initialization phase
   // If we have since moved, then we should never try to do a zero velocity update!
-  if (is_initialized_vio && updaterZUPT != nullptr && (!params.zupt_only_at_beginning || !has_moved_since_zupt)) {
+  // (a new time always sets the decision, so that a re-armed update after a shock does not leave it set)
+  if (is_initialized_vio && updaterZUPT != nullptr) {
     // If the same state time, use the previous timestep decision
     if (state->_timestamp != message.timestamp) {
-      did_zupt_update = updaterZUPT->try_update(state, message.timestamp);
+      did_zupt_update = zupt_allowed(message.timestamp) && updaterZUPT->try_update(state, message.timestamp);
     }
     if (did_zupt_update) {
       zupt_since_init = true;
       assert(state->_timestamp == message.timestamp);
+      if (params.zupt_only_at_beginning && has_moved_since_zupt) {
+        const double ts = propagator->last_shock_time();
+        if (ts != shock_zupt_logged) {
+          shock_zupt_logged = ts;
+          PRINT_WARNING(YELLOW "[SHOCK]: zero-velocity update after the shock ending %.3f (frame %.3f)\n" RESET, ts, message.timestamp);
+        }
+      }
       propagator->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       updaterZUPT->clean_old_imu_measurements(message.timestamp + state->_calib_dt_CAMtoIMU->value()(0) - 0.10);
       propagator->invalidate_cache();

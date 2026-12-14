@@ -98,6 +98,27 @@ struct VioManagerOptions {
   /// gives the depth). Without it a still start has no 3d point at all until the first motion.
   bool zupt_stereo_landmarks = false;
 
+  /// Shock handling (2026-12-14, the drone dropped on the floor: a 9.5 g impact sampled by 300 Hz snapshots integrated to
+  /// 0.8 m/s and 7 deg of error while the vehicle was at rest; the filter, still confident, stopped following the cameras).
+  /// An IMU sample is a shock if its specific force differs from gravity by more than shock_acc (m/s^2) or its rate exceeds
+  /// shock_gyro (rad/s); 0 turns a test off. Samples closer than shock_gap (s) form one event.
+  double shock_acc = 0.0;
+  double shock_gyro = 0.0;
+  double shock_gap = 0.5;
+
+  /// Every propagation interval that holds shock samples gets this extra uncertainty (1 sigma) on the orientation (deg),
+  /// velocity (m/s) and position (m), so the camera updates after the shock can pull the state back.
+  double shock_sigma_ori_deg = 10.0;
+  double shock_sigma_vel = 1.0;
+  double shock_sigma_pos = 0.05;
+
+  /// After a shock, allow zero-velocity updates again (also with zupt_only_at_beginning) on frames whose interval starts
+  /// shock_zupt_settle (s) after the last shock sample, until shock_zupt_window (s) after it. A ZUPT never runs over an
+  /// interval that holds shock samples (they would enter as "zero motion" measurements).
+  bool shock_rearm_zupt = false;
+  double shock_zupt_settle = 0.3;
+  double shock_zupt_window = 5.0;
+
   /// If we should record the timing performance to file
   bool record_timing_information = false;
 
@@ -122,6 +143,15 @@ struct VioManagerOptions {
       parser->parse_config("zupt_max_disparity", zupt_max_disparity);
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("zupt_stereo_landmarks", zupt_stereo_landmarks, false);
+      parser->parse_config("shock_acc", shock_acc, false);
+      parser->parse_config("shock_gyro", shock_gyro, false);
+      parser->parse_config("shock_gap", shock_gap, false);
+      parser->parse_config("shock_sigma_ori_deg", shock_sigma_ori_deg, false);
+      parser->parse_config("shock_sigma_vel", shock_sigma_vel, false);
+      parser->parse_config("shock_sigma_pos", shock_sigma_pos, false);
+      parser->parse_config("shock_rearm_zupt", shock_rearm_zupt, false);
+      parser->parse_config("shock_zupt_settle", shock_zupt_settle, false);
+      parser->parse_config("shock_zupt_window", shock_zupt_window, false);
       parser->parse_config("record_timing_information", record_timing_information);
       parser->parse_config("record_timing_filepath", record_timing_filepath);
     }
@@ -132,6 +162,9 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - zupt_stereo_landmarks: %d\n", zupt_stereo_landmarks);
+    PRINT_DEBUG("  - shock: acc %.1f m/s^2, gyro %.1f rad/s, gap %.2f s, sigma ori %.1f deg / vel %.2f m/s / pos %.2f m\n", shock_acc,
+                shock_gyro, shock_gap, shock_sigma_ori_deg, shock_sigma_vel, shock_sigma_pos);
+    PRINT_DEBUG("  - shock_rearm_zupt: %d (settle %.2f s, window %.1f s)\n", (int)shock_rearm_zupt, shock_zupt_settle, shock_zupt_window);
     PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
     PRINT_DEBUG("  - record timing filepath: %s\n", record_timing_filepath.c_str());
   }

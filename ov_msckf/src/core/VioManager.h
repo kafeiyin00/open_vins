@@ -282,6 +282,11 @@ protected:
   bool has_moved_since_zupt = false;
   bool zupt_since_init = false; // a ZUPT has updated the state since initialization (see initialized())
 
+  /// If a zero-velocity update may run on the frame at cam_time: never over shock samples; as configured
+  /// (zupt_only_at_beginning), or re-armed after a shock (shock_rearm_zupt)
+  bool zupt_allowed(double cam_time);
+  double shock_zupt_logged = -1; // last shock whose re-armed ZUPT was logged
+
   // zupt_init_stereo_landmarks(): when the standstill began and the last attempt; what it initialized (id ->
   // position then), to say after the first motion how many of them held and how far they moved
   double zupt_stereo_first = -1, zupt_stereo_last = -1, zupt_stereo_moved = -1;
