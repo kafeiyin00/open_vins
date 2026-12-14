@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <future>
@@ -28,6 +29,11 @@ Localizer::Localizer(std::shared_ptr<const RuntimeMap> map, const std::vector<Fi
   if (cams.size() != m.rig_T_imu_cam.size() || cams.size() != m.rig_fisheye.size())
     throw std::runtime_error("localizer: map has " + std::to_string(m.rig_T_imu_cam.size()) + " cameras, calibration " +
                              std::to_string(cams.size()));
+  // A different calibration is noted, not refused (user 2026-12-14: a recalibration made every old map unusable).
+  // The map's own calibration is used for nothing else: its landmarks are metric points in the map frame, and its
+  // descriptors come from virtual pinhole views (view_size, view_fov_deg) that each camera renders through its own
+  // fisheye model. So the current calibration, the one the current images need, is the right one to localize with.
+  // Only the camera count above is structural.
   for (size_t i = 0; i < cams.size(); i++) {
     // Tolerances by what each number is: the same Kalibr result reaches the map (PC) and the
     // board through different text formatting (the board keeps 10 significant digits), which
@@ -36,10 +42,22 @@ Localizer::Localizer(std::shared_ptr<const RuntimeMap> map, const std::vector<Fi
     const auto &f = m.rig_fisheye[i];
     const auto c = cams[i].model();
     bool intr_ok = true;
-    for (int j = 0; j < 10; j++)
+    double d_px = 0.0;
+    for (int j = 0; j < 10; j++) {
       intr_ok = intr_ok && std::abs(f[j] - c[j]) < (j < 4 ? 1e-3 : j < 8 ? 1e-6 : 0.5);
-    if (!intr_ok || (m.rig_T_imu_cam[i] - cams[i].T_imu_cam).cwiseAbs().maxCoeff() > 1e-6)
-      throw std::runtime_error("localizer: " + cams[i].name + " calibration differs from the one the map was built with");
+      if (j < 4)
+        d_px = std::max(d_px, std::abs(f[j] - c[j]));
+    }
+    const Eigen::Matrix4d &Tm = m.rig_T_imu_cam[i], &Tc = cams[i].T_imu_cam;
+    if (intr_ok && (Tm - Tc).cwiseAbs().maxCoeff() <= 1e-6)
+      continue;
+    const Eigen::Matrix3d dR = Tm.block<3, 3>(0, 0).transpose() * Tc.block<3, 3>(0, 0);
+    const double d_deg = std::acos(std::min(1.0, std::max(-1.0, (dR.trace() - 1.0) / 2.0))) * 180.0 / M_PI;
+    const double d_cm = (Tm.block<3, 1>(0, 3) - Tc.block<3, 1>(0, 3)).norm() * 100.0;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "%s%s: focal/centre up to %.2f px, extrinsics %.2f deg / %.1f cm", calib_note_.empty() ? "" : "; ",
+                  cams[i].name.c_str(), d_px, d_deg, d_cm);
+    calib_note_ += buf;
   }
   OrbSpec spec;
   spec.n_features = p.orb_n;

@@ -69,7 +69,8 @@ struct LocResult {
 /// thread; T_map_odom()/predict() may be called from any thread.
 class Localizer {
 public:
-  /// Throws if the calibration (fisheye intrinsics, extrinsics) differs from the map's.
+  /// Throws if the camera count differs from the map's. A different calibration (fisheye intrinsics, extrinsics) is
+  /// only noted in calib_note(): the current one is used.
   Localizer(std::shared_ptr<const RuntimeMap> map, const std::vector<FisheyeCam> &cams, const LocParams &p);
 
   void set_start(const Eigen::Matrix4d &T_map_odom);
@@ -83,6 +84,8 @@ public:
 
   const RuntimeMap &map() const { return *map_; }
   const LocParams &params() const { return p_; }
+  /// What differs from the calibration the map was built with, per camera; empty if nothing
+  const std::string &calib_note() const { return calib_note_; }
 
 private:
   std::vector<Obs> match_camera(int ci, const cv::Mat &gray, const Eigen::Matrix4d &T_pred, const std::vector<int> &lm,
@@ -98,6 +101,7 @@ private:
   mutable std::mutex mtx_;
   Eigen::Matrix4d T_map_odom_ = Eigen::Matrix4d::Identity();
   bool started_ = false, locked_ = false;
+  std::string calib_note_;
   int misses_ = 0;
   double last_ok_stamp_ = -1.0;
   struct Cand { Eigen::Matrix4d T_mo; double stamp; int inliers; };

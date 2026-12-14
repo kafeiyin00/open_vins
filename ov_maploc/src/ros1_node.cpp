@@ -154,6 +154,9 @@ public:
     auto map = std::make_shared<RuntimeMap>(RuntimeMap::load(map_path));
     const auto cams = load_ring(calib, masks);
     loc_ = std::make_unique<Localizer>(map, cams, p);
+    if (!loc_->calib_note().empty())
+      ROS_WARN("maploc: the map was built with another calibration, localizing with the current one (%s)",
+               loc_->calib_note().c_str());
     n_cams_ = (int)cams.size();
 
     for (int i = 0; i < n_cams_; i++) {
